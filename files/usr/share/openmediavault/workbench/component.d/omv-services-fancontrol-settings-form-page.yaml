@@ -1,0 +1,205 @@
+version: "1.0"
+type: component
+data:
+  name: omv-services-fancontrol-settings-form-page
+  type: formPage
+  config:
+    request:
+      service: FanControl
+      get:
+        method: getSettings
+      post:
+        method: setSettings
+    fields:
+      - type: divider
+        title: _("Control mode")
+      - type: select
+        name: mode
+        label: _("Mode")
+        value: "auto"
+        store:
+          data:
+            - ["manual", _("Manual - fixed fan speed")]
+            - ["auto", _("Automatic - temperature curve")]
+        validators:
+          required: true
+        hint: _("Manual runs the fan at a fixed speed. Automatic adjusts the speed between the configured temperatures.")
+      - type: slider
+        name: percent
+        label: _("Fan speed")
+        value: 50
+        step: 1
+        validators:
+          min: 0
+          max: 100
+          required: true
+        hint: _("Fixed fan speed in percent. Values below 20% may stall the fan; use with care.")
+        modifiers:
+          - type: visible
+            constraint:
+              operator: eq
+              arg0:
+                prop: mode
+              arg1: "manual"
+      - type: divider
+        title: _("Temperature curve")
+        modifiers:
+          - type: visible
+            constraint:
+              operator: eq
+              arg0:
+                prop: mode
+              arg1: "auto"
+      - type: numberInput
+        name: temp_low
+        label: _("Lower temperature")
+        value: 50
+        validators:
+          min: 0
+          max: 120
+          patternType: integer
+          required: true
+        hint: _("Temperature in &deg;C at which the minimum fan speed is used. The speed is interpolated between this and the upper temperature. It is only reduced after the temperature has dropped by 2&nbsp;&deg;C to avoid rapid fan oscillation.")
+        modifiers:
+          - type: visible
+            constraint:
+              operator: eq
+              arg0:
+                prop: mode
+              arg1: "auto"
+      - type: numberInput
+        name: temp_high
+        label: _("Upper temperature")
+        value: 80
+        validators:
+          min: 0
+          max: 120
+          patternType: integer
+          required: true
+        hint: _("Temperature in &deg;C at which the maximum fan speed is used.")
+        modifiers:
+          - type: visible
+            constraint:
+              operator: eq
+              arg0:
+                prop: mode
+              arg1: "auto"
+      - type: slider
+        name: speed_low
+        label: _("Minimum fan speed")
+        value: 30
+        step: 1
+        validators:
+          min: 0
+          max: 100
+          required: true
+        hint: _("Fan speed used at or below the lower temperature.")
+        modifiers:
+          - type: visible
+            constraint:
+              operator: eq
+              arg0:
+                prop: mode
+              arg1: "auto"
+      - type: slider
+        name: speed_high
+        label: _("Maximum fan speed")
+        value: 100
+        step: 1
+        validators:
+          min: 0
+          max: 100
+          required: true
+        hint: _("Fan speed used at or above the upper temperature.")
+        modifiers:
+          - type: visible
+            constraint:
+              operator: eq
+              arg0:
+                prop: mode
+              arg1: "auto"
+      - type: numberInput
+        name: interval
+        label: _("Update interval")
+        value: 5
+        validators:
+          min: 2
+          max: 60
+          patternType: integer
+          required: true
+        hint: _("Seconds between temperature readings.")
+        modifiers:
+          - type: visible
+            constraint:
+              operator: eq
+              arg0:
+                prop: mode
+              arg1: "auto"
+      - type: divider
+        title: _("Hardware")
+      - type: select
+        name: fan
+        label: _("Fan")
+        value: "auto"
+        valueField: "id"
+        textField: "label"
+        validators:
+          required: true
+        hint: _("PWM fan channel to control. Auto-detect prefers the pwmfan device and otherwise the first writable pwm1 channel.")
+        store:
+          proxy:
+            service: FanControl
+            get:
+              method: enumerateFans
+      - type: select
+        name: temp_source
+        label: _("Temperature sensor")
+        value: "auto"
+        valueField: "id"
+        textField: "label"
+        validators:
+          required: true
+        hint: _("Temperature sensor used for the automatic curve. Auto-detect prefers a CPU/SOC thermal sensor.")
+        store:
+          proxy:
+            service: FanControl
+            get:
+              method: enumerateTempSensors
+      - type: divider
+        title: _("Live status")
+      - type: textInput
+        name: currenttemp
+        label: _("Temperature")
+        submitValue: false
+        readonly: true
+      - type: textInput
+        name: currentrpm
+        label: _("Current fan speed")
+        submitValue: false
+        readonly: true
+      - type: textInput
+        name: currentpwm
+        label: _("Current PWM")
+        submitValue: false
+        readonly: true
+      - type: textInput
+        name: currentmode
+        label: _("Active control")
+        submitValue: false
+        readonly: true
+      - type: textInput
+        name: hardware
+        label: _("Hardware")
+        submitValue: false
+        readonly: true
+      - type: textInput
+        name: activesensor
+        label: _("Active sensor")
+        submitValue: false
+        readonly: true
+    buttons:
+      - template: submit
+      - template: cancel
+        execute:
+          type: url
+          url: "/services"

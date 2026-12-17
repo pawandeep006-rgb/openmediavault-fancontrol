@@ -1,0 +1,24 @@
+#!/bin/sh
+#
+# Copyright (C) 2026 openmediavault-fancontrol contributors
+
+set -e
+
+case "$1" in
+    remove|upgrade|deconfigure)
+        systemctl stop fanctl.service >/dev/null 2>&1 || :
+        # Make sure the kernel thermal trip points are restored even if the
+        # daemon had to be killed before it could handle SIGTERM.
+        /usr/sbin/fanctl restore-thermal >/dev/null 2>&1 || :
+    ;;
+
+    failed-upgrade|abort-install|abort-upgrade|disappear)
+    ;;
+
+    *)
+        echo "prerm called with unknown argument '$1'" >&2
+        exit 1
+    ;;
+esac
+
+exit 0

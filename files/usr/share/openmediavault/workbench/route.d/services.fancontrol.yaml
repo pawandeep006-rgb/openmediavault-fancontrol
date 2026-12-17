@@ -1,0 +1,7 @@
+version: "1.0"
+type: route
+data:
+  url: "/services/fancontrol"
+  title: _("Fan Control")
+  editing: true
+  component: omv-services-fancontrol-settings-form-page

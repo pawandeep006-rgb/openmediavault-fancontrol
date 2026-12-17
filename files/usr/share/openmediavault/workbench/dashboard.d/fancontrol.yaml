@@ -1,0 +1,21 @@
+version: "1.0"
+type: dashboard-widget
+data:
+  id: 8b7d1f3a-6c42-4e91-a5d8-3f0c9b2e7a14
+  type: grid
+  reloadPeriod: 5000
+  permissions:
+    role:
+      - admin
+  title: _("CPU Fan")
+  description: _("Displays the current CPU fan speed, temperature, PWM and control mode.")
+  grid:
+    item:
+      class: "omv-text-center omv-text-nowrap omv-background-color-selected-button"
+      title: "{{ title }}"
+      content: "{{ value }}"
+    store:
+      proxy:
+        service: FanControl
+        get:
+          method: getDashboard

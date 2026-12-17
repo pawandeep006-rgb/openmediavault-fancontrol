@@ -1,0 +1,7 @@
+version: "1.0"
+type: navigation-item
+data:
+  path: "services.fancontrol"
+  text: _("Fan Control")
+  icon: "mdi:fan"
+  url: "/services/fancontrol"

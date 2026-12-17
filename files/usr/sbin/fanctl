@@ -1,0 +1,1114 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""fanctl - generic PWM fan control for Linux using hwmon and thermal sysfs.
+
+Works with Raspberry Pi 5 pwmfan and any other hwmon PWM fan channel.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+VERSION = "1.0.0"
+
+DEFAULTS: dict[str, Any] = {
+    "MODE": "auto",
+    "PERCENT": 50,
+    "TEMP_LOW": 50,
+    "TEMP_HIGH": 80,
+    "SPEED_LOW": 30,
+    "SPEED_HIGH": 100,
+    "INTERVAL": 5,
+    "FAN": "auto",
+    "TEMP_SOURCE": "auto",
+}
+CONF_KEYS = (
+    "MODE",
+    "PERCENT",
+    "TEMP_LOW",
+    "TEMP_HIGH",
+    "SPEED_LOW",
+    "SPEED_HIGH",
+    "INTERVAL",
+    "FAN",
+    "TEMP_SOURCE",
+)
+INT_RANGES = {
+    "PERCENT": (0, 100),
+    "TEMP_LOW": (0, 150),
+    "TEMP_HIGH": (0, 150),
+    "SPEED_LOW": (0, 100),
+    "SPEED_HIGH": (0, 100),
+    "INTERVAL": (1, 3600),
+}
+MIN_SAFE = 20
+THERMAL_BACKSTOP = 95
+HYSTERESIS = 2
+
+
+def sysfs_root() -> Path:
+    return Path(os.environ.get("FANCTL_SYSFS", "/sys"))
+
+
+def conf_path() -> Path:
+    return Path(os.environ.get("FANCTL_CONF", "/etc/fanctl.conf"))
+
+
+def status_path() -> Path:
+    return Path(os.environ.get("FANCTL_STATUS", "/run/fanctl.status"))
+
+
+def pid_path() -> Path:
+    return Path(os.environ.get("FANCTL_PID", "/run/fanctl.pid"))
+
+
+def thermal_orig_path() -> Path:
+    return Path(os.environ.get("FANCTL_THERMAL_ORIG", "/run/fanctl.thermal.orig"))
+
+
+def _read_text(path: Optional[Path]) -> Optional[str]:
+    if path is None:
+        return None
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+
+
+def _read_int(path: Optional[Path]) -> Optional[int]:
+    text = _read_text(path)
+    if text is None or text == "":
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
+def _write_text(path: Path, value: Any) -> bool:
+    try:
+        Path(path).write_text(f"{value}\n", encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def clamp(value: int, low: int, high: int) -> int:
+    return max(low, min(high, value))
+
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+def parse_conf_text(text: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip().upper()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if key in CONF_KEYS:
+            values[key] = value
+    return values
+
+
+def coerce_conf(values: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(DEFAULTS)
+    for key, value in values.items():
+        key = str(key).upper()
+        if key not in CONF_KEYS:
+            continue
+        if key == "MODE":
+            if str(value).lower() in ("manual", "auto"):
+                merged[key] = str(value).lower()
+        elif key in INT_RANGES:
+            try:
+                number = int(str(value).strip())
+            except (TypeError, ValueError):
+                continue
+            low, high = INT_RANGES[key]
+            merged[key] = clamp(number, low, high)
+        elif key in ("FAN", "TEMP_SOURCE"):
+            text = str(value).strip()
+            merged[key] = text if text else "auto"
+    return merged
+
+
+def load_conf(path: Optional[Path] = None) -> dict[str, Any]:
+    target = path or conf_path()
+    text = _read_text(target)
+    if not text:
+        return coerce_conf({})
+    return coerce_conf(parse_conf_text(text))
+
+
+def save_conf(cfg: dict[str, Any], path: Optional[Path] = None) -> None:
+    target = path or conf_path()
+    clean = coerce_conf(cfg)
+    lines = [f"{key}={clean[key]}" for key in CONF_KEYS]
+    content = "\n".join(lines) + "\n"
+    target = Path(target)
+    tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+    tmp.write_text(content, encoding="utf-8")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, target)
+
+
+# ---------------------------------------------------------------------------
+# Hardware discovery
+# ---------------------------------------------------------------------------
+
+@dataclass
+class FanDevice:
+    id: str
+    name: str
+    occurrence: int
+    total_occurrences: int
+    channel: str
+    hwmon_path: Path
+    pwm_path: Path
+    enable_path: Optional[Path]
+    rpm_path: Optional[Path]
+    writable: bool
+
+    def read_state(self) -> dict[str, Any]:
+        raw = _read_int(self.pwm_path)
+        rpm = _read_int(self.rpm_path)
+        enabled = _read_int(self.enable_path)
+        return {
+            "id": self.id,
+            "name": self.name,
+            "channel": self.channel,
+            "path": str(self.pwm_path),
+            "hwmon": str(self.hwmon_path),
+            "writable": self.writable,
+            "pwm_raw": raw,
+            "pwm": raw_to_pct(raw) if raw is not None else None,
+            "rpm": rpm,
+            "pwm_enable": enabled,
+        }
+
+    def label(self) -> str:
+        state = self.read_state()
+        details = []
+        if state["rpm"] is not None:
+            details.append(f"{state['rpm']} RPM")
+        if state["pwm"] is not None:
+            details.append(f"{state['pwm']}%")
+        suffix = f" ({', '.join(details)})" if details else ""
+        return f"{self.name} / {self.channel}{suffix}"
+
+
+@dataclass
+class TempSensor:
+    id: str
+    kind: str
+    name: str
+    channel: str
+    occurrence: int
+    total_occurrences: int
+    path: Path
+    extra_label: Optional[str] = None
+
+    def read_temp(self) -> Optional[int]:
+        raw = _read_int(self.path)
+        if raw is None:
+            return None
+        return raw // 1000
+
+    def label(self) -> str:
+        temp = self.read_temp()
+        temp_text = f" ({temp} °C)" if temp is not None else " (unavailable)"
+        if self.kind == "thermal":
+            return f"{self.name}{temp_text}"
+        if self.extra_label:
+            return f"{self.name} {self.extra_label}{temp_text}"
+        return f"{self.name} / {self.channel}{temp_text}"
+
+    def info(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "kind": self.kind,
+            "name": self.name,
+            "channel": self.channel,
+            "path": str(self.path),
+            "label": self.label(),
+            "temp": self.read_temp(),
+        }
+
+
+def _numeric_suffix(path: Path) -> int:
+    match = re.search(r"(\d+)$", path.name)
+    return int(match.group(1)) if match else 0
+
+
+def _iter_hwmon(root: Path):
+    base = root / "class" / "hwmon"
+    if not base.is_dir():
+        return
+    entries = []
+    for directory in sorted(base.glob("hwmon*"), key=_numeric_suffix):
+        if not directory.is_dir():
+            continue
+        name = _read_text(directory / "name") or directory.name
+        entries.append((directory, name))
+    totals = Counter(name for _, name in entries)
+    seen: Counter[str] = Counter()
+    for directory, name in entries:
+        seen[name] += 1
+        yield directory, name, seen[name], totals[name]
+
+
+def discover_fans(root: Optional[Path] = None) -> list[FanDevice]:
+    root = root or sysfs_root()
+    fans: list[FanDevice] = []
+    for directory, name, occurrence, total in _iter_hwmon(root):
+        pwm_files = []
+        try:
+            for entry in directory.iterdir():
+                match = re.fullmatch(r"pwm(\d+)", entry.name)
+                if match and entry.is_file():
+                    pwm_files.append((int(match.group(1)), entry))
+        except OSError:
+            continue
+        for number, pwm_file in sorted(pwm_files):
+            channel = f"pwm{number}"
+            fan_id = (
+                f"{name}#{occurrence}/{channel}"
+                if total > 1
+                else f"{name}/{channel}"
+            )
+            enable = directory / f"pwm{number}_enable"
+            rpm_file = directory / f"fan{number}_input"
+            if not rpm_file.exists():
+                candidates = []
+                try:
+                    for entry in directory.iterdir():
+                        if re.fullmatch(r"fan\d+_input", entry.name):
+                            candidates.append(entry)
+                except OSError:
+                    candidates = []
+                rpm_file = sorted(candidates, key=_numeric_suffix)[0] if candidates else None
+            fans.append(
+                FanDevice(
+                    id=fan_id,
+                    name=name,
+                    occurrence=occurrence,
+                    total_occurrences=total,
+                    channel=channel,
+                    hwmon_path=directory,
+                    pwm_path=pwm_file,
+                    enable_path=enable if enable.exists() else None,
+                    rpm_path=rpm_file if rpm_file is not None and rpm_file.exists() else None,
+                    writable=os.access(pwm_file, os.W_OK),
+                )
+            )
+    return fans
+
+
+def _auto_fan(fans: list[FanDevice]) -> Optional[FanDevice]:
+    if not fans:
+        return None
+    preferences = [
+        [f for f in fans if f.name == "pwmfan" and f.channel == "pwm1" and f.writable],
+        [f for f in fans if f.channel == "pwm1" and f.writable],
+        [f for f in fans if f.writable],
+        [f for f in fans if f.name == "pwmfan"],
+        fans,
+    ]
+    for group in preferences:
+        if group:
+            return group[0]
+    return None
+
+
+def resolve_fan(selector: Any, root: Optional[Path] = None) -> Optional[FanDevice]:
+    fans = discover_fans(root)
+    if not fans:
+        return None
+    selector = str(selector or "auto").strip()
+    if selector == "auto":
+        return _auto_fan(fans)
+    for fan in fans:
+        if fan.id == selector:
+            return fan
+    # Accept legacy separators such as "pwmfan:pwm1".
+    normalized = selector.replace(":", "/")
+    for fan in fans:
+        if fan.id == normalized:
+            return fan
+    if "/" not in normalized:
+        for fan in fans:
+            if fan.name == normalized and fan.channel == "pwm1":
+                return fan
+    return None
+
+
+def discover_sensors(root: Optional[Path] = None) -> list[TempSensor]:
+    root = root or sysfs_root()
+    sensors: list[TempSensor] = []
+
+    thermal_base = root / "class" / "thermal"
+    zones = []
+    if thermal_base.is_dir():
+        for zone in sorted(thermal_base.glob("thermal_zone*"), key=_numeric_suffix):
+            if zone.is_dir() and (zone / "temp").exists():
+                zones.append(zone)
+    zone_types: Counter[str] = Counter()
+    zone_entries = []
+    for zone in zones:
+        zone_type = _read_text(zone / "type") or zone.name
+        zone_entries.append((zone, zone_type))
+        zone_types[zone_type] += 1
+    zone_seen: Counter[str] = Counter()
+    for zone, zone_type in zone_entries:
+        zone_seen[zone_type] += 1
+        total = zone_types[zone_type]
+        sensor_id = (
+            f"thermal:{zone_type}#{zone_seen[zone_type]}"
+            if total > 1
+            else f"thermal:{zone_type}"
+        )
+        sensors.append(
+            TempSensor(
+                id=sensor_id,
+                kind="thermal",
+                name=zone_type,
+                channel=zone.name,
+                occurrence=zone_seen[zone_type],
+                total_occurrences=total,
+                path=zone / "temp",
+            )
+        )
+
+    for directory, name, occurrence, total in _iter_hwmon(root):
+        temp_files = []
+        try:
+            for entry in directory.iterdir():
+                match = re.fullmatch(r"temp(\d+)_input", entry.name)
+                if match and entry.is_file():
+                    temp_files.append((int(match.group(1)), entry))
+        except OSError:
+            continue
+        for number, temp_file in sorted(temp_files):
+            channel = f"temp{number}"
+            sensor_id = (
+                f"hwmon:{name}#{occurrence}/{channel}"
+                if total > 1
+                else f"hwmon:{name}/{channel}"
+            )
+            extra = _read_text(directory / f"temp{number}_label")
+            sensors.append(
+                TempSensor(
+                    id=sensor_id,
+                    kind="hwmon",
+                    name=name,
+                    channel=channel,
+                    occurrence=occurrence,
+                    total_occurrences=total,
+                    path=temp_file,
+                    extra_label=extra,
+                )
+            )
+    return sensors
+
+
+def _auto_sensor(sensors: list[TempSensor]) -> Optional[TempSensor]:
+    readable = [s for s in sensors if s.read_temp() is not None]
+    if not readable:
+        return None
+
+    def rank(sensor: TempSensor) -> tuple[int, int]:
+        name = sensor.name.lower()
+        if sensor.kind == "thermal":
+            if name in ("cpu-thermal", "cpu_thermal", "soc-thermal", "x86_pkg_temp"):
+                return (0, 0)
+            if "cpu" in name or "soc" in name or "pkg" in name:
+                return (0, 1)
+            return (2, 0)
+        if name in ("cpu_thermal", "coretemp", "k10temp", "zenpower", "soc_thermal"):
+            return (1, 0)
+        return (3, 0)
+
+    return sorted(readable, key=rank)[0]
+
+
+def resolve_sensor(selector: Any, root: Optional[Path] = None) -> Optional[TempSensor]:
+    sensors = discover_sensors(root)
+    selector = str(selector or "auto").strip()
+    if selector == "auto":
+        return _auto_sensor(sensors)
+    for sensor in sensors:
+        if sensor.id == selector:
+            return sensor
+    return None
+
+
+# ---------------------------------------------------------------------------
+# PWM and curve helpers
+# ---------------------------------------------------------------------------
+
+def pwm_raw(percent: int) -> int:
+    percent = clamp(int(percent), 0, 100)
+    return (percent * 255 + 50) // 100
+
+
+def raw_to_pct(raw: int) -> int:
+    return clamp((int(raw) * 100 + 127) // 255, 0, 100)
+
+
+def round_to_5(percent: int) -> int:
+    return clamp(((int(percent) + 2) // 5) * 5, 0, 100)
+
+
+def calc_speed(
+    temp: int,
+    temp_low: int,
+    temp_high: int,
+    speed_low: int,
+    speed_high: int,
+) -> int:
+    temp = int(temp)
+    temp_low = int(temp_low)
+    temp_high = int(temp_high)
+    speed_low = int(speed_low)
+    speed_high = int(speed_high)
+    if temp_high <= temp_low:
+        return speed_high if temp >= temp_high else speed_low
+    if temp <= temp_low:
+        return speed_low
+    if temp >= temp_high:
+        return speed_high
+    return speed_low + (temp - temp_low) * (speed_high - speed_low) // (
+        temp_high - temp_low
+    )
+
+
+def apply_pwm(fan: FanDevice, percent: int) -> bool:
+    if fan.enable_path is not None:
+        # Request manual control on drivers that distinguish it. Some drivers
+        # do not implement pwm*_enable; the failure is harmless.
+        _write_text(fan.enable_path, 1)
+    return _write_text(fan.pwm_path, pwm_raw(percent))
+
+
+# ---------------------------------------------------------------------------
+# Thermal governor handling
+# ---------------------------------------------------------------------------
+
+def _matching_cdev_types(fan: FanDevice, root: Path) -> set[str]:
+    types = {fan.name}
+    if fan.name == "pwmfan":
+        types.add("pwm-fan")
+    device_link = fan.hwmon_path / "device"
+    if device_link.exists():
+        try:
+            target = device_link.resolve()
+        except OSError:
+            target = None
+        if target is not None and (root / "class" / "thermal").is_dir():
+            for cdev in (root / "class" / "thermal").glob("cooling_device*"):
+                cdev_device = cdev / "device"
+                if not cdev_device.exists():
+                    continue
+                try:
+                    if cdev_device.resolve() != target:
+                        continue
+                except OSError:
+                    continue
+                cdev_type = _read_text(cdev / "type")
+                if cdev_type:
+                    types.add(cdev_type)
+    return {item for item in types if item}
+
+
+def _cdev_type(link: Path) -> Optional[str]:
+    cdev_type = _read_text(link / "type")
+    if cdev_type:
+        return cdev_type
+    try:
+        target = link.resolve()
+    except OSError:
+        return None
+    return _read_text(target / "type")
+
+
+def disable_thermal_fan(
+    fan: FanDevice,
+    root: Optional[Path] = None,
+    orig_path: Optional[Path] = None,
+) -> int:
+    """Move active thermal trips for this fan out of the way.
+
+    The kernel thermal governor can rewrite pwm1 whenever a trip point is
+    crossed. Raise active trips for this fan's cooling device to a 95 C safety
+    backstop and keep the originals in /run so they can be restored later.
+    Returns the number of modified trip points.
+    """
+    root = root or sysfs_root()
+    orig_path = orig_path or thermal_orig_path()
+    matching_types = _matching_cdev_types(fan, root)
+    if not matching_types:
+        return 0
+    saved: dict[str, str] = {}
+    if orig_path.exists():
+        for line in (_read_text(orig_path) or "").splitlines():
+            parts = line.split()
+            if len(parts) >= 3:
+                saved[parts[0]] = " ".join(parts[:3])
+    modified = 0
+    backstop = int(THERMAL_BACKSTOP) * 1000
+    thermal_base = root / "class" / "thermal"
+    for zone in sorted(thermal_base.glob("thermal_zone*"), key=_numeric_suffix):
+        if not zone.is_dir():
+            continue
+        try:
+            links = sorted(zone.glob("cdev*"), key=_numeric_suffix)
+        except OSError:
+            continue
+        for link in links:
+            if not re.fullmatch(r"cdev\d+", link.name):
+                continue
+            if not link.is_dir():
+                continue
+            cdev_type = _cdev_type(link)
+            if cdev_type not in matching_types:
+                continue
+            idx = _read_text(zone / f"{link.name}_trip_point")
+            if idx is None or not idx.isdigit():
+                continue
+            base = zone / f"trip_point_{idx}"
+            base_text = str(base)
+            if _read_text(Path(base_text + "_type")) != "active":
+                continue
+            temp = _read_int(Path(base_text + "_temp"))
+            if temp is None:
+                continue
+            if base_text not in saved:
+                hyst = _read_int(Path(base_text + "_hyst"))
+                line = f"{base_text} {temp} {hyst if hyst is not None else 0}"
+                saved[base_text] = line
+                try:
+                    orig_path.parent.mkdir(parents=True, exist_ok=True)
+                    with orig_path.open("a", encoding="utf-8") as handle:
+                        handle.write(line + "\n")
+                except OSError:
+                    pass
+            if temp < backstop:
+                if _write_text(Path(base_text + "_temp"), backstop):
+                    modified += 1
+    return modified
+
+
+def restore_thermal_fan(orig_path: Optional[Path] = None) -> int:
+    orig_path = orig_path or thermal_orig_path()
+    if not orig_path.exists():
+        return 0
+    restored = 0
+    text = _read_text(orig_path) or ""
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        base = parts[0]
+        temp = parts[1]
+        hyst = parts[2] if len(parts) >= 3 else None
+        temp_file = Path(base + "_temp")
+        if temp_file.exists() and _write_text(temp_file, temp):
+            restored += 1
+        hyst_file = Path(base + "_hyst")
+        if hyst is not None and hyst_file.exists():
+            _write_text(hyst_file, hyst)
+    try:
+        orig_path.unlink()
+    except OSError:
+        pass
+    return restored
+
+
+# ---------------------------------------------------------------------------
+# Runtime status
+# ---------------------------------------------------------------------------
+
+def parse_status_text(text: str) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for line in text.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            result[key.strip()] = value.strip()
+    return result
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def daemon_running() -> bool:
+    pid = _read_int(pid_path())
+    return pid is not None and _pid_alive(pid)
+
+
+def write_status(
+    mode: str,
+    temp: Optional[int],
+    percent: Optional[int],
+    fan: Optional[FanDevice],
+    state: Optional[dict[str, Any]] = None,
+) -> None:
+    if state is None and fan is not None:
+        state = fan.read_state()
+    state = state or {}
+    rpm = state.get("rpm")
+    lines = [
+        f"MODE={mode}",
+        f"TEMP={'' if temp is None else temp}",
+        f"PCT={'' if percent is None else percent}",
+        f"FAN={fan.id if fan is not None else ''}",
+        f"RPM={'' if rpm is None else rpm}",
+    ]
+    target = status_path()
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def collect_status(cfg: Optional[dict[str, Any]] = None, root: Optional[Path] = None) -> dict[str, Any]:
+    root = root or sysfs_root()
+    cfg = cfg or load_conf()
+    fan = resolve_fan(cfg["FAN"], root)
+    sensor = resolve_sensor(cfg["TEMP_SOURCE"], root)
+    fan_state = fan.read_state() if fan is not None else None
+    temp = sensor.read_temp() if sensor is not None else None
+    running = daemon_running()
+    status_file = parse_status_text(_read_text(status_path()) or "") if running else {}
+    enable = fan_state.get("pwm_enable") if fan_state else None
+    if running:
+        active_mode = status_file.get("MODE", "")
+        if active_mode not in ("auto", "manual"):
+            active_mode = cfg["MODE"]
+    elif conf_path().exists():
+        active_mode = "stopped"
+    elif enable == 0:
+        active_mode = "firmware"
+    else:
+        active_mode = "stopped"
+    return {
+        "mode": cfg["MODE"],
+        "percent": cfg["PERCENT"],
+        "temp_low": cfg["TEMP_LOW"],
+        "temp_high": cfg["TEMP_HIGH"],
+        "speed_low": cfg["SPEED_LOW"],
+        "speed_high": cfg["SPEED_HIGH"],
+        "interval": cfg["INTERVAL"],
+        "fan_selector": cfg["FAN"],
+        "temp_selector": cfg["TEMP_SOURCE"],
+        "fan_present": fan is not None,
+        "fan": fan_state,
+        "sensor_present": sensor is not None and temp is not None,
+        "sensor": sensor.info() if sensor is not None else None,
+        "temp": temp,
+        "rpm": fan_state.get("rpm") if fan_state else None,
+        "pwm": fan_state.get("pwm") if fan_state else None,
+        "pwm_raw": fan_state.get("pwm_raw") if fan_state else None,
+        "running": running,
+        "active_mode": active_mode,
+        "conf_exists": conf_path().exists(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Service control
+# ---------------------------------------------------------------------------
+
+def _systemd_active() -> bool:
+    if os.environ.get("FANCTL_NO_SYSTEMD"):
+        return False
+    return Path("/run/systemd/system").is_dir()
+
+
+def restart_service() -> bool:
+    if not _systemd_active():
+        return True
+    try:
+        result = subprocess.run(
+            ["systemctl", "restart", "fanctl.service"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return result.returncode == 0
+    except OSError:
+        return False
+
+
+def stop_service() -> bool:
+    if not _systemd_active():
+        return True
+    try:
+        result = subprocess.run(
+            ["systemctl", "stop", "fanctl.service"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return result.returncode == 0
+    except OSError:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Daemon loops
+# ---------------------------------------------------------------------------
+
+def _apply_and_record(
+    fan: FanDevice,
+    percent: int,
+    mode: str,
+    temp: Optional[int],
+) -> None:
+    apply_pwm(fan, percent)
+    write_status(mode, temp, percent, fan, fan.read_state())
+
+
+def run_manual(cfg: dict[str, Any], fan: FanDevice, stop: threading.Event) -> None:
+    percent = int(cfg["PERCENT"])
+    want = pwm_raw(percent)
+    _apply_and_record(fan, percent, "manual", None)
+    while not stop.is_set():
+        if _read_int(fan.pwm_path) != want:
+            apply_pwm(fan, percent)
+        sensor = resolve_sensor(cfg["TEMP_SOURCE"])
+        temp = sensor.read_temp() if sensor is not None else None
+        write_status("manual", temp, percent, fan, fan.read_state())
+        if stop.wait(float(cfg["INTERVAL"])):
+            break
+
+
+def run_auto(cfg: dict[str, Any], fan: FanDevice, stop: threading.Event) -> None:
+    temp_low = int(cfg["TEMP_LOW"])
+    temp_high = int(cfg["TEMP_HIGH"])
+    speed_low = int(cfg["SPEED_LOW"])
+    speed_high = int(cfg["SPEED_HIGH"])
+    interval = float(cfg["INTERVAL"])
+    last_pct = -1
+    last_temp = 0
+    print(
+        "fanctl: automatic curve active "
+        f"({speed_low}% <= {temp_low} C, {speed_high}% >= {temp_high} C, "
+        f"{cfg['INTERVAL']}s, fan {fan.id})",
+        flush=True,
+    )
+    while not stop.is_set():
+        sensor = resolve_sensor(cfg["TEMP_SOURCE"])
+        temp = sensor.read_temp() if sensor is not None else None
+        if temp is None:
+            print(
+                "fanctl: cannot read temperature sensor, using full speed",
+                file=sys.stderr,
+                flush=True,
+            )
+            _apply_and_record(fan, 100, "auto", None)
+            last_pct = 100
+            last_temp = 0
+            if stop.wait(interval):
+                break
+            continue
+        pct = round_to_5(
+            calc_speed(temp, temp_low, temp_high, speed_low, speed_high)
+        )
+        should_change = (
+            last_pct < 0
+            or pct > last_pct
+            or (pct < last_pct and last_temp - temp >= HYSTERESIS)
+        )
+        if should_change and pct != last_pct:
+            apply_pwm(fan, pct)
+            last_pct = pct
+            last_temp = temp
+        if last_pct >= 0 and _read_int(fan.pwm_path) != pwm_raw(last_pct):
+            apply_pwm(fan, last_pct)
+        write_status("auto", temp, last_pct, fan, fan.read_state())
+        if stop.wait(interval):
+            break
+
+
+def cmd_run() -> int:
+    cfg = load_conf()
+    fan: Optional[FanDevice] = None
+    deadline = time.monotonic() + 30.0
+    while fan is None:
+        fan = resolve_fan(cfg["FAN"])
+        if fan is not None or time.monotonic() >= deadline:
+            break
+        time.sleep(1.0)
+    if fan is None:
+        print(
+            f"fanctl: no matching PWM fan found for '{cfg['FAN']}', giving up",
+            file=sys.stderr,
+        )
+        return 0
+
+    stop = threading.Event()
+
+    def _handle_signal(signum, frame):
+        stop.set()
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    try:
+        pid_path().parent.mkdir(parents=True, exist_ok=True)
+        pid_path().write_text(f"{os.getpid()}\n", encoding="utf-8")
+    except OSError:
+        pass
+
+    # Normalize any stale state from a previous crash before taking over.
+    restore_thermal_fan()
+    modified = disable_thermal_fan(fan)
+    if modified:
+        print(
+            f"fanctl: moved {modified} thermal trip point(s) to the "
+            f"{THERMAL_BACKSTOP} C safety backstop",
+            flush=True,
+        )
+    print(f"fanctl: controlling {fan.id} ({fan.pwm_path}) in {cfg['MODE']} mode", flush=True)
+
+    try:
+        if cfg["MODE"] == "auto":
+            run_auto(cfg, fan, stop)
+        else:
+            run_manual(cfg, fan, stop)
+    finally:
+        restore_thermal_fan()
+        for path in (pid_path(), status_path()):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI commands
+# ---------------------------------------------------------------------------
+
+def active_mode_text(mode: str) -> str:
+    return {
+        "auto": "Automatic",
+        "manual": "Manual",
+        "stopped": "Stopped",
+        "firmware": "Firmware",
+    }.get(mode, "n/a")
+
+
+def print_status(data: dict[str, Any]) -> None:
+    temp = data.get("temp")
+    rpm = data.get("rpm")
+    pwm = data.get("pwm")
+    raw = data.get("pwm_raw")
+    temp_text = f"{temp} C" if temp is not None else "n/a"
+    rpm_text = f"{rpm} RPM" if rpm is not None else "n/a"
+    pwm_text = f"{pwm}% (raw {raw})" if pwm is not None else "n/a"
+    print(
+        f"Mode: {data['active_mode']} | CPU temp: {temp_text} | "
+        f"fan: {rpm_text} | PWM {pwm_text}"
+    )
+    fan = data.get("fan")
+    if fan:
+        print(f"Fan device: {fan['id']} ({fan['path']})")
+    else:
+        print(f"Fan device: not found (configured: {data['fan_selector']})")
+    sensor = data.get("sensor")
+    if sensor:
+        print(f"Temperature sensor: {sensor['id']} ({sensor['path']})")
+    else:
+        print(f"Temperature sensor: not found (configured: {data['temp_selector']})")
+    if data["mode"] == "auto":
+        print(
+            f"Curve: {data['speed_low']}% at <= {data['temp_low']} C -> "
+            f"{data['speed_high']}% at >= {data['temp_high']} C, "
+            f"update every {data['interval']}s"
+        )
+    else:
+        print(f"Manual speed: {data['percent']}%")
+
+
+def cmd_status(json_mode: bool = False) -> int:
+    data = collect_status()
+    if json_mode:
+        print(json.dumps(data, separators=(",", ":")))
+    else:
+        print_status(data)
+    return 0
+
+
+def cmd_discover(json_mode: bool = False) -> int:
+    root = sysfs_root()
+    fans = discover_fans(root)
+    sensors = discover_sensors(root)
+    if json_mode:
+        payload = {
+            "fans": [fan.read_state() for fan in fans],
+            "sensors": [sensor.info() for sensor in sensors],
+            "fans_labels": {fan.id: fan.label() for fan in fans},
+            "sensors_labels": {sensor.id: sensor.label() for sensor in sensors},
+        }
+        print(json.dumps(payload, separators=(",", ":")))
+        return 0
+    if not fans:
+        print("No PWM fan channels found under /sys/class/hwmon")
+    for fan in fans:
+        writable = "writable" if fan.writable else "read-only"
+        print(f"fan  {fan.id:<28} {fan.label()} [{fan.pwm_path}] ({writable})")
+    if not sensors:
+        print("No readable temperature sensors found")
+    for sensor in sensors:
+        print(f"temp {sensor.id:<36} {sensor.label()} [{sensor.path}]")
+    return 0
+
+
+def cmd_set(percent_value: str) -> int:
+    try:
+        percent = int(str(percent_value).strip())
+    except ValueError:
+        print("fanctl: speed must be an integer 0-100", file=sys.stderr)
+        return 1
+    if percent < 0 or percent > 100:
+        print("fanctl: speed must be an integer 0-100", file=sys.stderr)
+        return 1
+    if percent < MIN_SAFE:
+        print(
+            f"fanctl: warning: {percent}% is below {MIN_SAFE}%; "
+            "the CPU may overheat under load.",
+            file=sys.stderr,
+        )
+    cfg = load_conf()
+    cfg["MODE"] = "manual"
+    cfg["PERCENT"] = percent
+    save_conf(cfg)
+    if not restart_service():
+        print("fanctl: failed to restart fanctl.service", file=sys.stderr)
+        return 1
+    if _systemd_active():
+        time.sleep(2.0)
+    data = collect_status(cfg)
+    rpm = data.get("rpm")
+    rpm_text = f"{rpm} RPM" if rpm is not None else "n/a"
+    print(f"CPU fan set to {percent}% (manual), now {rpm_text}")
+    return 0
+
+
+def cmd_auto() -> int:
+    cfg = load_conf()
+    cfg["MODE"] = "auto"
+    save_conf(cfg)
+    if not restart_service():
+        print("fanctl: failed to restart fanctl.service", file=sys.stderr)
+        return 1
+    print(
+        f"CPU fan set to automatic: {cfg['SPEED_LOW']}% at <= {cfg['TEMP_LOW']} C -> "
+        f"{cfg['SPEED_HIGH']}% at >= {cfg['TEMP_HIGH']} C "
+        f"(update {cfg['INTERVAL']}s, fan {cfg['FAN']}, sensor {cfg['TEMP_SOURCE']})"
+    )
+    return 0
+
+
+def cmd_reset() -> int:
+    stop_service()
+    restore_thermal_fan()
+    for path in (conf_path(), status_path(), pid_path()):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    print("Saved fan setting cleared and fan control stopped.")
+    print("The kernel/firmware fan control is active again.")
+    return 0
+
+
+def cmd_restore_thermal() -> int:
+    restored = restore_thermal_fan()
+    print(f"Restored {restored} thermal trip point(s).")
+    return 0
+
+
+def usage() -> str:
+    return (
+        "Usage: fanctl [status] [--json] | discover [--json] | <0-100> | "
+        "set <0-100> | auto | run | reset | restore-thermal | version\n"
+        "  status           show fan, temperature, PWM and control mode\n"
+        "  discover         list detected hwmon PWM fans and temperature sensors\n"
+        "  set <0-100>      switch to manual mode at a fixed fan speed\n"
+        "  auto             switch to automatic temperature curve mode\n"
+        "  run              run the fan control daemon (used by systemd)\n"
+        "  reset            stop fan control and remove the saved config\n"
+    )
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    json_mode = False
+    if "--json" in args:
+        args.remove("--json")
+        json_mode = True
+    if not args or args[0] == "status":
+        return cmd_status(json_mode)
+    command = args[0]
+    if command in ("-h", "--help", "help"):
+        print(usage(), end="")
+        return 0
+    if command in ("version", "--version"):
+        print(f"fanctl {VERSION}")
+        return 0
+    if command == "discover":
+        return cmd_discover(json_mode)
+    if command == "run" or command == "apply":
+        return cmd_run()
+    if command == "set":
+        if len(args) < 2:
+            print("usage: fanctl set <0-100>", file=sys.stderr)
+            return 1
+        return cmd_set(args[1])
+    if command == "auto":
+        return cmd_auto()
+    if command == "reset":
+        return cmd_reset()
+    if command in ("restore-thermal", "restore"):
+        return cmd_restore_thermal()
+    if command == "off":
+        return cmd_set("0")
+    if re.fullmatch(r"\d+", command):
+        return cmd_set(command)
+    print(usage(), end="", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

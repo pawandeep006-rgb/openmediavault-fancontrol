@@ -1,0 +1,7 @@
+# Build output
+build/
+dist/
+*.deb
+__pycache__/
+*.pyc
+.pytest_cache/

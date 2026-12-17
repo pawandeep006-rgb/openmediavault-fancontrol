@@ -1,0 +1,60 @@
+[
+	{
+		"type": "rpc",
+		"id": "rpc.fancontrol.setSettings",
+		"params": {
+			"type": "object",
+			"properties": {
+				"mode": {
+					"type": "string",
+					"enum": ["manual", "auto"],
+					"required": true
+				},
+				"percent": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 100,
+					"required": true
+				},
+				"fan": {
+					"type": "string",
+					"required": true
+				},
+				"temp_source": {
+					"type": "string",
+					"required": true
+				},
+				"temp_low": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 120,
+					"required": true
+				},
+				"temp_high": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 120,
+					"required": true
+				},
+				"speed_low": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 100,
+					"required": true
+				},
+				"speed_high": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 100,
+					"required": true
+				},
+				"interval": {
+					"type": "integer",
+					"minimum": 2,
+					"maximum": 60,
+					"required": true
+				}
+			}
+		}
+	}
+]

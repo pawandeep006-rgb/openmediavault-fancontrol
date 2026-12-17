@@ -1,0 +1,17 @@
+Package: openmediavault-fancontrol
+Version: 1.0.0-1
+Section: misc
+Priority: optional
+Architecture: all
+XB-Plugin-Section: system
+Depends: openmediavault (>= 8.0), python3
+Conflicts: openmediavault-fanctl
+Replaces: openmediavault-fanctl
+Provides: openmediavault-fanctl
+Maintainer: PAWANDEEP SINGH <pawandeep006-rgb@users.noreply.github.com>
+Description: Generic PWM fan control plugin for OpenMediaVault 8
+ Adds a Fan Control page under Services with manual and automatic
+ temperature-curve modes, live readout and a CPU Fan dashboard widget.
+ Discovers PWM fans and temperature sensors generically through the Linux
+ hwmon and thermal sysfs interfaces. Works with Raspberry Pi 5 pwmfan and
+ other hwmon PWM fan channels.

@@ -1,0 +1,14 @@
+[Unit]
+Description=CPU fan control (fanctl)
+After=systemd-modules-load.service
+ConditionPathExists=/etc/fanctl.conf
+
+[Service]
+Type=simple
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/sbin/fanctl run
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

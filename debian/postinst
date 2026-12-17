@@ -1,0 +1,59 @@
+#!/bin/sh
+#
+# Copyright (C) 2026 openmediavault-fancontrol contributors
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+
+set -e
+
+. /etc/default/openmediavault
+. /usr/share/openmediavault/scripts/helper-functions
+
+case "$1" in
+    configure)
+        dpkg-trigger update-workbench
+
+        echo "Updating configuration database ..."
+        omv-confdbadm create "conf.service.fancontrol"
+
+        # Generate the runtime configuration on a fresh install. On upgrades
+        # keep an existing file so values changed via the CLI survive.
+        if [ ! -f /etc/fanctl.conf ]; then
+            conf_get() {
+                value="$(omv_config_get "/config/services/fancontrol/${1}")"
+                printf '%s' "${value}"
+            }
+            cat > /etc/fanctl.conf <<EOF
+MODE=$(conf_get mode)
+PERCENT=$(conf_get percent)
+TEMP_LOW=$(conf_get temp_low)
+TEMP_HIGH=$(conf_get temp_high)
+SPEED_LOW=$(conf_get speed_low)
+SPEED_HIGH=$(conf_get speed_high)
+INTERVAL=$(conf_get interval)
+FAN=$(conf_get fan)
+TEMP_SOURCE=$(conf_get temp_source)
+EOF
+            chmod 0644 /etc/fanctl.conf
+        fi
+
+        systemctl daemon-reload || :
+        systemctl enable fanctl.service >/dev/null 2>&1 || :
+        systemctl restart fanctl.service >/dev/null 2>&1 || :
+
+        dpkg-trigger restart-engined
+    ;;
+
+    abort-upgrade|abort-remove|abort-deconfigure)
+    ;;
+
+    *)
+        echo "postinst called with unknown argument '$1'" >&2
+        exit 1
+    ;;
+esac
+
+exit 0

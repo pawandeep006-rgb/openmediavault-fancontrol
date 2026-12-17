@@ -1,0 +1,60 @@
+{
+	"type": "config",
+	"id": "conf.service.fancontrol",
+	"title": "Fan Control",
+	"queryinfo": {
+		"xpath": "//services/fancontrol",
+		"iterable": false
+	},
+	"properties": {
+		"mode": {
+			"type": "string",
+			"enum": ["manual", "auto"],
+			"default": "auto"
+		},
+		"percent": {
+			"type": "integer",
+			"minimum": 0,
+			"maximum": 100,
+			"default": 50
+		},
+		"fan": {
+			"type": "string",
+			"default": "auto"
+		},
+		"temp_source": {
+			"type": "string",
+			"default": "auto"
+		},
+		"temp_low": {
+			"type": "integer",
+			"minimum": 0,
+			"maximum": 120,
+			"default": 50
+		},
+		"temp_high": {
+			"type": "integer",
+			"minimum": 0,
+			"maximum": 120,
+			"default": 80
+		},
+		"speed_low": {
+			"type": "integer",
+			"minimum": 0,
+			"maximum": 100,
+			"default": 30
+		},
+		"speed_high": {
+			"type": "integer",
+			"minimum": 0,
+			"maximum": 100,
+			"default": 100
+		},
+		"interval": {
+			"type": "integer",
+			"minimum": 2,
+			"maximum": 60,
+			"default": 5
+		}
+	}
+}
